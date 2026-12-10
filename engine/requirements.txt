@@ -1,0 +1,4 @@
+# Live Translate - engine dependencies
+faster-whisper>=1.1    # Whisper (CTranslate2) + PyAV (audio decoding) + Silero VAD
+numpy>=1.24
+soundcard>=0.4.3       # "system audio" mode (WASAPI loopback)
