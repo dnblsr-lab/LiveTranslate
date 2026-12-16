@@ -1,3 +1,5 @@
+**English** | [Polski](README.pl.md)
+
 # Live Translate – real-time translated subtitles in VLC (local Whisper + LLM)
 
 A VLC plugin that recognises speech in the video you are watching, translates it with a **local**
@@ -5,6 +7,9 @@ language model into the language of your choice and shows it as subtitles on the
 Nothing leaves your computer (apart from downloading the models once).
 
 ![Live Translate in VLC](docs/screenshot_en.png)
+
+<sub>Test setup (synthetic voices, scripted translations). The speaker is a woman, so the Polish subtitle uses the feminine forms
+*bałam, myślałam* ("I was scared, I thought") – see [Context and speaker gender](#context-and-speaker-gender).</sub>
 
 ```
  VLC ─────────────────────────────────────────────────────────────────┐
@@ -65,8 +70,41 @@ Options in the window:
 - **Interface language** – Automatic (same as VLC) / English / Polski.
 - **Also show the original** – the original text in brackets under the translation (great for learning a language).
 - **Analyze the whole file** – the engine processes the video to the end regardless of playback and saves the `.srt` itself.
+- **Detect speaker gender** – guesses from the voice whether a man or a woman is speaking and tells the translator
+  (for languages where words change with the speaker's gender – see below).
+- **Keep swearing (no censoring)** – asks the model to translate profanity as strongly as in the original.
 - **Save subtitles (.srt)** – saves what is already translated next to the video as `movie.en.srt`
   (VLC loads it automatically the next time you play the video).
+
+## Context and speaker gender
+
+A subtitle line on its own is often ambiguous: *"I did it"* is *zrobiłem* or *zrobiłam* in Polish depending on who
+says it, *"you"* may be one person or many, a sentence may continue in the next subtitle. So every line goes to the
+model together with:
+
+- **the previous lines** (`[context] previous_lines`, 4 by default) with their translations – consistent wording,
+  pronouns, the flow of the dialogue;
+- **the next lines** (`next_lines`, 2) – in file mode they are already known thanks to the look-ahead, so a sentence
+  split over two subtitles is translated as a whole;
+- **recurring names** (`names`) – capitalised words that keep coming back (*Frodo, Gandalf*), so they are spelled the
+  same way everywhere (and inflected where the language needs it);
+- **the speaker's gender** – guessed from the pitch of the voice: the median pitch of a line below 155 Hz → man,
+  above 170 Hz → woman. Lines in between, lines drowned in music and lines with two voices (a quick exchange) get
+  **no hint** – the model then decides on its own, as before. Chat models get `[woman]` / `[man]` labels in front of
+  the lines; TranslateGemma gets one sentence in its prompt (*"The text is spoken by a woman."*).
+
+**5.1 / 7.1 audio:** dialogue in films is mixed almost entirely into the **center channel**. The engine listens to that
+channel only (`[file] center_channel = auto`), so music and effects from the other channels do not reach Whisper –
+fewer recognition errors and a much more reliable gender guess. Stereo tracks are used as before.
+
+**Limitations of the gender guess:** it is a heuristic. Children, very low female or very high male voices may be
+marked wrongly or not at all, and the gender of the person *being spoken to* is only inferred by the model from the
+dialogue. If it does more harm than good for a film, untick *Detect speaker gender* (it can also be tuned:
+`male_below_hz`, `female_above_hz`).
+
+**Swearing:** *Keep swearing* adds an instruction not to censor or soften. Chat models follow it well; TranslateGemma
+was trained to be cautious and may still tone things down – for uncensored subtitles in Polish try
+`SpeakLeash/bielik-11b-v3.1-instruct:Q4_K_M` or `qwen3:14b` (`[llm] model`).
 
 ## Interface language
 
@@ -101,8 +139,9 @@ should stay well above 1.5. If `small` gives you e.g. `x6`, try `medium`.
 - `translategemma:12b` (default) – a Google model specialised in translation (55 languages).
   The engine automatically uses its official prompt format.
 - `translategemma:4b` – for weaker graphics cards.
-- Any chat model (e.g. `gemma3:12b`, `qwen3:14b`, or a model tuned for your language) – the engine then uses a
-  "subtitle translator" prompt with the previous lines as context. Reasoning ("thinking") models work (the `<think>`
+- Any chat model (e.g. `gemma3:12b`, `qwen3:14b`, or a model tuned for your language such as the Polish
+  `SpeakLeash/bielik-11b-v3.1-instruct:Q4_K_M`) – the engine then uses a "subtitle translator" prompt with the
+  context described above; chat models make the best use of it. Reasoning ("thinking") models work (the `<think>`
   part is removed) but are slower – non-reasoning variants are a better choice.
 
 ## AMD graphics cards (Radeon)
@@ -130,9 +169,15 @@ should stay well above 1.5. If `small` gives you e.g. `x6`, try `medium`.
 | `[asr] backend` | `faster-whisper` (in-process), `openai` (external server), `dummy` (test without a model) |
 | `[asr] initial_prompt` | a hint for Whisper, e.g. character names – improves their spelling |
 | `[llm] url` / `model` | address of the OpenAI-compatible API and the model name (LM Studio: `http://127.0.0.1:1234/v1`) |
+| `[llm] keep_profanity` | default of the *Keep swearing* option (the VLC window overrides it) |
+| `[llm] translategemma_hints` | `false` = TranslateGemma's prompt exactly as published, without the gender/swearing sentences |
+| `[context] previous_lines`, `next_lines` | how many earlier / following lines the model sees as context |
+| `[context] names` | give the model the list of recurring names |
+| `[context] speaker_gender` | default of the *Detect speaker gender* option; `male_below_hz` / `female_above_hz` = thresholds |
 | `[subtitles] lookahead` | how many seconds analysis runs ahead of playback (file mode) |
 | `[subtitles] max_line_chars`, `max_lines` | subtitle line breaking |
 | `[file] audio_language` | with several audio tracks, pick one by language, e.g. `eng` |
+| `[file] center_channel` | `auto` = 5.1/7.1 tracks: listen to the center (dialogue) channel only; `off` = full mix |
 | `[loopback] device` | part of the output device name, if you do not want the default one |
 
 The port (`8765`) is also set at the top of both `.lua` files – change it in all three places.
@@ -151,6 +196,9 @@ The port (`8765`) is also set at the top of both `.lua` files – change it in a
 | System audio mode also picks up other apps | mute other sources or use file mode |
 | Subtitles shown twice | a previously saved `movie.xx.srt` next to the video was loaded by VLC – disable it (*Subtitle → Sub Track → Disable*) or stop Live Translate |
 | No subtitles at all | VLC: *Tools → Preferences → Subtitles/OSD* – on-screen display (OSD) must be enabled |
+| Wrong he/she forms | untick *Detect speaker gender*, or adjust `male_below_hz` / `female_above_hz` (the engine console shows `[F]` / `[M]` before each line) |
+| TranslateGemma returns odd text (e.g. translates the hint itself) | `[llm] translategemma_hints = false` |
+| A 5.1 film with dialogue outside the center channel (rare) | `[file] center_channel = off` |
 
 **Test without models:** `start_engine.bat --asr-backend dummy` – the engine does not recognise speech, it only
 detects that "someone is speaking" and sends a test sentence to the LLM. This checks VLC + the LLM before you
@@ -179,6 +227,7 @@ The system-audio mode was written for Windows (WASAPI) and has not been tested o
 - Quality depends on Whisper: music and overlapping voices reduce accuracy; the silence filter (VAD) and a filter
   for typical "hallucinations" (e.g. *"Thanks for watching"*) cut most of the junk.
 - VLC's on-screen text has no styles (colours, italics) – it is plain text with an outline.
+- The speaker's gender is guessed from the voice pitch – a heuristic, not speaker recognition (see above).
 
 ## Files
 
@@ -196,5 +245,5 @@ LiveTranslate/
 └─ docs/                        screenshots
 ```
 
-Engine API (for the curious): `/status`, `/config?on=1&lang=en&src=auto&mode=auto&pos=bottom&ui=en`,
+Engine API (for the curious): `/status`, `/config?on=1&lang=en&src=auto&mode=auto&pos=bottom&gender=1&profanity=1&ui=en`,
 `/sub?uri=…&t=…` (used by the subtitle module), `/export`.

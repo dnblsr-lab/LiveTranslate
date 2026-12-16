@@ -44,7 +44,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SR = 16000  # Whisper works on 16 kHz mono
 
 log = logging.getLogger("live-translate")
@@ -97,6 +97,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "state_off": "off",
         "with_original": " | with original",
         "whole_file": " | whole file",
+        "with_gender": " | speaker gender",
+        "with_profanity": " | uncensored",
         "ui_changed": "Interface language: {lang}",
         "st_loading_asr": "Live Translate: loading the speech recognition model…",
         "st_asr_failed": "Live Translate: speech model error – see the engine window",
@@ -135,6 +137,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "banner_lang": " Lang:    {lang}",
         "banner_hint": " In VLC: View → Live Translate → Start.   Quit: Ctrl+C",
         "shutting_down": "Shutting down…",
+        "g_f": "F",
+        "g_m": "M",
+        "audio_center": "center channel only (dialogue)",
+        "center_failed": "Center channel unavailable ({e}) – using the full mix",
     },
     "pl": {
         "asr_loading": "Ładuję model Whisper: {desc} – przy pierwszym uruchomieniu zostanie pobrany z internetu…",
@@ -176,6 +182,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "state_off": "wyłączone",
         "with_original": " | z oryginałem",
         "whole_file": " | cały plik",
+        "with_gender": " | płeć mówiącego",
+        "with_profanity": " | bez cenzury",
         "ui_changed": "Język interfejsu: {lang}",
         "st_loading_asr": "Live Translate: ładuję model rozpoznawania mowy…",
         "st_asr_failed": "Live Translate: błąd modelu mowy – szczegóły w oknie silnika",
@@ -214,6 +222,10 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "banner_lang": " Język:   {lang}",
         "banner_hint": " W VLC: Widok → Live Translate → Start.   Zamknięcie: Ctrl+C",
         "shutting_down": "Zamykam…",
+        "g_f": "K",
+        "g_m": "M",
+        "audio_center": "tylko kanał centralny (dialogi)",
+        "center_failed": "Kanał centralny niedostępny ({e}) – używam pełnego miksu",
     },
 }
 
@@ -309,14 +321,18 @@ DEFAULT_CONFIG = {
     "llm": {
         "url": "http://127.0.0.1:11434/v1", "model": "translategemma:12b", "api_key": "",
         "temperature": "0.1", "timeout": "120", "prompt_style": "auto", "batch_size": "6",
-        "context_lines": "3",
+        "keep_profanity": "true", "translategemma_hints": "true",
+    },
+    "context": {
+        "previous_lines": "4", "next_lines": "2", "names": "true",
+        "speaker_gender": "true", "male_below_hz": "155", "female_above_hz": "170",
     },
     "subtitles": {
         "target": "auto", "source": "auto", "position": "bottom", "show_original": "false",
         "max_line_chars": "42", "max_lines": "3", "min_duration": "1.2", "chars_per_second": "17",
         "lookahead": "45",
     },
-    "file": {"audio_stream": "auto", "audio_language": ""},
+    "file": {"audio_stream": "auto", "audio_language": "", "center_channel": "auto"},
     "loopback": {"device": "", "commit_delay": "1.2", "max_lag": "10"},
 }
 
@@ -488,6 +504,94 @@ def split_long(seg: Seg, max_chars: int) -> List[Tuple[float, float, str]]:
         d = dur * len(p) / total
         out.append((t, t + d, p))
         t += d
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Speaker gender from voice pitch (YIN F0 estimation, vectorised numpy)
+# ─────────────────────────────────────────────────────────────────────────────
+def estimate_f0(x: np.ndarray, sr: int = SR, fmin: float = 65.0, fmax: float = 400.0,
+                frame: int = 640, hop: int = 160, thresh: float = 0.15) -> Tuple[np.ndarray, int]:
+    """(fundamental frequency [Hz] of the voiced frames, number of frames analysed);
+    40 ms frames, 10 ms hop at 16 kHz."""
+    x = np.asarray(x, dtype=np.float32)
+    if len(x) < frame:
+        return np.zeros(0, dtype=np.float32), 0
+    hop = max(hop, (len(x) - frame) // 1500)  # long segments: at most ~1500 frames
+    n = 1 + (len(x) - frame) // hop
+    idx = np.arange(frame)[None, :] + hop * np.arange(n)[:, None]
+    fr = x[idx]
+    fr = fr - fr.mean(axis=1, keepdims=True)
+    energy = (fr ** 2).mean(axis=1)
+    fr = fr[energy > max(1e-7, 0.05 * float(np.percentile(energy, 95)))]  # skip near-silent frames
+    if len(fr) == 0:
+        return np.zeros(0, dtype=np.float32), n
+    tau_max, tau_min = int(sr / fmin), int(sr / fmax)
+    w = frame - tau_max
+    nfft = 1 << int(np.ceil(np.log2(frame + w)))
+    # difference function d(tau) = sum (x[j] - x[j+tau])^2 via FFT cross-correlation + cumulative energies
+    acf = np.fft.irfft(np.conj(np.fft.rfft(fr[:, :w], nfft)) * np.fft.rfft(fr, nfft), nfft)[:, : tau_max + 1]
+    csum = np.concatenate([np.zeros((len(fr), 1)), np.cumsum(fr.astype(np.float64) ** 2, axis=1)], axis=1)
+    taus = np.arange(tau_max + 1)
+    d = csum[:, w][:, None] + (csum[:, w + taus] - csum[:, taus]) - 2.0 * acf
+    d[:, 0] = 0.0
+    cmnd = np.ones_like(d)  # cumulative mean normalised difference
+    cmnd[:, 1:] = d[:, 1:] * taus[1:] / np.maximum(np.cumsum(d[:, 1:], axis=1), 1e-12)
+    sub = cmnd[:, tau_min: tau_max + 1]
+    below = sub < thresh
+    f0 = []
+    for i in np.where(below.any(axis=1))[0]:
+        t = int(np.argmax(below[i]))       # first dip under the threshold…
+        while t + 1 < sub.shape[1] and sub[i, t + 1] < sub[i, t]:
+            t += 1                           # …down to its local minimum
+        tau = float(t + tau_min)
+        if 0 < t < sub.shape[1] - 1:         # parabolic interpolation
+            a, b, c = sub[i, t - 1], sub[i, t], sub[i, t + 1]
+            den = a - 2 * b + c
+            if den > 1e-12:
+                tau += 0.5 * (a - c) / den
+        f0.append(sr / tau)
+    return np.array(f0, dtype=np.float32), n
+
+
+def classify_gender(x: np.ndarray, male_below: float = 155.0, female_above: float = 170.0,
+                    min_frames: int = 8, max_mixed: float = 0.2) -> Tuple[Optional[str], float]:
+    """('m' | 'f' | None, median pitch). None when unsure (too little voice, pitch in the grey zone,
+    two voices in one segment) – the translator then gets no hint rather than a wrong one."""
+    f0, frames = estimate_f0(x)
+    if len(f0) < max(min_frames, 0.1 * frames):  # hardly any clear voice (e.g. drowned in music)
+        return None, 0.0
+    med = float(np.median(f0))
+    if med < 70.0:  # below any speaking voice – periodic noise or music, not speech
+        return None, med
+    # a quick exchange inside one segment: many frames clearly low AND many clearly high
+    if min(float(np.mean(f0 < male_below - 5)), float(np.mean(f0 > female_above + 5))) >= max_mixed:
+        return None, med
+    if med < male_below:
+        return "m", med
+    if med > female_above:
+        return "f", med
+    return None, med
+
+
+# Recurring names (for consistent spelling/declension): capitalised words that do not start a sentence.
+NOT_NAMES = {"I", "I'm", "I'll", "I've", "I'd", "OK", "Okay", "Mr", "Mrs", "Ms", "Dr", "Sir", "Madam", "Mom",
+             "Mum", "Dad", "God", "Oh", "Hey", "Yes", "No", "Well", "Please", "Thanks", "Thank", "Sorry", "Hello",
+             "Hi", "Bye", "Yeah", "Okej", "Pan", "Pani", "Panie", "Boże", "Tak", "Nie", "Dobra", "Hej", "Cześć"}
+
+
+TITLES = {"Mr", "Mrs", "Ms", "Dr", "St", "Prof", "Sgt", "Lt", "Capt", "Col", "Gen", "Jr", "Sr"}
+
+
+def extract_names(text: str) -> List[Tuple[str, bool]]:
+    """Capitalised words that may be names, as (word, seen in the middle of a sentence)."""
+    out, start = [], True
+    for tok in text.split():
+        word = tok.strip("\"'“”„«»()[]{}.,!?…:;—–-")
+        if (len(word) > 1 and word[0].isupper() and not word.isupper()
+                and word not in NOT_NAMES and not any(ch.isdigit() for ch in word)):
+            out.append((word, not start))
+        start = (tok.endswith((".", "!", "?", "…", ":")) and tok.rstrip(".") not in TITLES) or tok in ("-", "—", "–")
     return out
 
 
@@ -680,7 +784,7 @@ def decide_commit(segs: List[Seg], dur: float, is_last: bool, margin: float):
 class FileAudioReader:
     """Decodes a file's audio track (PyAV/FFmpeg) to 16 kHz mono, with buffering and seeking."""
 
-    def __init__(self, src: str, stream_pref: str = "auto", lang_pref: str = ""):
+    def __init__(self, src: str, stream_pref: str = "auto", lang_pref: str = "", center: str = "auto"):
         import av  # PyAV is a dependency of faster-whisper
 
         self.av = av
@@ -721,6 +825,16 @@ class FileAudioReader:
             self.duration = None
         lang = self.stream.metadata.get("language") or "?"
         self.desc = tr("audio_desc", index=self.stream.index, lang=lang, codec=self.stream.codec_context.name)
+        # 5.1 / 7.1: dialogue lives almost entirely in the center channel – take only that one,
+        # so music and effects from the other channels do not reach Whisper
+        try:
+            names = [ch.name for ch in self.stream.codec_context.layout.channels]
+        except Exception:
+            names = []
+        self.use_center = center.lower() not in ("off", "false", "no", "0") and "FC" in names and len(names) >= 3
+        if self.use_center:
+            self.desc += ", " + tr("audio_center")
+        self.center_resampler = None
         self.buf = np.zeros(0, dtype=np.float32)
         self.buf_start: Optional[float] = None
         self.eof = False
@@ -741,6 +855,7 @@ class FileAudioReader:
                 raise RuntimeError(tr("err_seek", e=e))
         self.gen = self.container.decode(self.stream)
         self.resampler = self.av.AudioResampler(format="s16", layout="mono", rate=SR)
+        self.center_resampler = self.av.AudioResampler(format="s16", layout="mono", rate=SR)
         self.buf = np.zeros(0, dtype=np.float32)
         self.buf_start = None
         self.eof = False
@@ -750,21 +865,47 @@ class FileAudioReader:
         if arrs:
             self.buf = np.concatenate([self.buf] + [a.astype(np.float32) / 32768.0 for a in arrs])
 
+    def _center_frame(self, frame):
+        """Mono frame with just the center (FC) channel, or None when the frame has none."""
+        names = [ch.name for ch in frame.layout.channels]
+        if "FC" not in names:
+            return None
+        arr = frame.to_ndarray()
+        if not frame.format.is_planar:
+            arr = arr.reshape(-1, len(names)).T
+        ch = arr[names.index("FC")]
+        if np.issubdtype(ch.dtype, np.integer):
+            ch = ch.astype(np.float32) / float(np.iinfo(ch.dtype).max + 1)
+        mono = self.av.AudioFrame.from_ndarray(np.ascontiguousarray(ch, dtype=np.float32)[None, :],
+                                               format="fltp", layout="mono")
+        mono.sample_rate = frame.sample_rate
+        return mono
+
     def _decode_more(self) -> None:
         try:
             frame = next(self.gen)
         except StopIteration:
             self.eof = True
-            try:
-                self._append(self.resampler.resample(None))
-            except Exception:
-                pass
+            for rs in (self.center_resampler, self.resampler):
+                try:
+                    self._append(rs.resample(None))
+                except Exception:
+                    pass
             return
         except self.av.error.InvalidDataError:
             return
         if self.buf_start is None:
             self.buf_start = (float(frame.pts * frame.time_base) - self.t0) if frame.pts is not None else self.seek_target
         frame.pts = None
+        if self.use_center:
+            try:
+                mono = self._center_frame(frame)
+                if mono is not None:
+                    self._append(self.center_resampler.resample(mono))
+                    return
+            except Exception as e:  # unusual sample format / older PyAV – fall back to the full mix
+                self.use_center = False
+                log.warning(tr("center_failed", e=e))
         try:
             out = self.resampler.resample(frame)
         except ValueError:  # format change in the middle of the stream
@@ -887,13 +1028,27 @@ def strip_think(s: str) -> str:
     return s
 
 
+# speaker labels a model may echo back ("[woman] …", "(K) …", "Kobieta: …")
+LABEL_RE = re.compile(r"^\s*(?:[\[(](?:woman|man|female|male|kobieta|mężczyzna|[kmf])[\])]|"
+                      r"(?:woman|man|kobieta|mężczyzna)\s*:)\s*", re.IGNORECASE)
+
+
 def clean_line(s: str) -> str:
     s = " ".join(s.replace("\n", " ").split())
+    s = LABEL_RE.sub("", s)
     s = re.sub(r"^(translation|tłumaczenie|übersetzung)\s*:\s*", "", s, flags=re.I)
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'“”„«»":
         s = s[1:-1].strip()
     s = s.strip("„”“")
     return s
+
+
+@dataclass
+class TLine:
+    """A line handed to the translator: text, speaker gender ('m' / 'f' / None), known translation."""
+    text: str
+    gender: Optional[str] = None
+    tr: str = ""
 
 
 class Translator:
@@ -912,7 +1067,7 @@ class Translator:
             style = "translategemma" if "translategemma" in self.model.lower() else "chat"
         self.style = style
         self.batch_size = max(1, cfg.i("llm", "batch_size"))
-        self.context_lines = max(0, cfg.i("llm", "context_lines"))
+        self.tg_hints = cfg.b("llm", "translategemma_hints")
         self.no_think = "qwen3" in self.model.lower()
         self.opener = _opener_for(self.base)
         self.desc = f"{self.model} @ {self.base} (prompt: {self.style})"
@@ -953,46 +1108,95 @@ class Translator:
         return strip_think(msg.get("content") or "").strip()
 
     # --- TranslateGemma: official template (a single user message, 2 blank lines before the text) ---
-    def _tg_prompt(self, text: str, src: str, tgt_code: str, tgt_name: str) -> str:
+    def _tg_prompt(self, text: str, src: str, tgt_code: str, tgt_name: str, hints: str = "") -> str:
         sn = lang_name(src)
         return (f"You are a professional {sn} ({src}) to {tgt_name} ({tgt_code}) translator. "
                 f"Your goal is to accurately convey the meaning and nuances of the original {sn} text "
                 f"while adhering to {tgt_name} grammar, vocabulary, and cultural sensitivities.\n"
+                + (hints + "\n" if hints else "") +
                 f"Produce only the {tgt_name} translation, without any additional explanations or commentary. "
                 f"Please translate the following {sn} text into {tgt_name}:\n\n\n{text}")
 
-    def _translate_tg(self, lines: List[str], src: str, tgt_code: str, tgt_name: str) -> List[str]:
-        if len(lines) > 1:
-            txt = "\n".join(" ".join(l.split()) for l in lines)
-            res = self.chat([{"role": "user", "content": self._tg_prompt(txt, src, tgt_code, tgt_name)}],
-                            max_tokens=90 * len(lines) + 60)
+    def _tg_hints(self, gender: Optional[str], profanity: bool) -> str:
+        """Extra sentences for TranslateGemma's template (can be turned off: [llm] translategemma_hints)."""
+        if not self.tg_hints:
+            return ""
+        parts = []
+        if gender == "f":
+            parts.append("The text is spoken by a woman.")
+        elif gender == "m":
+            parts.append("The text is spoken by a man.")
+        if profanity:
+            parts.append("Keep any swearing and vulgar language as strong as in the original; do not censor or soften it.")
+        return " ".join(parts)
+
+    def _translate_tg(self, lines: List[TLine], src: str, tgt_code: str, tgt_name: str,
+                      before: List[TLine], gender: bool, profanity: bool) -> List[str]:
+        kinds = {l.gender for l in lines}
+        g = next(iter(kinds)) if gender and len(kinds) == 1 else None
+        hints = self._tg_hints(g, profanity)
+        # context window: TranslateGemma only translates, so the previous lines are translated together with
+        # the batch and their output is dropped (the gender hint is about the batch; context output is discarded)
+        ctx = before[-2:]
+        texts = [" ".join(l.text.split()) for l in ctx + lines]
+        if len(texts) > 1:
+            res = self.chat([{"role": "user", "content": self._tg_prompt("\n".join(texts), src, tgt_code, tgt_name, hints)}],
+                            max_tokens=90 * len(texts) + 60)
             out = [clean_line(x) for x in res.splitlines() if x.strip()]
-            if len(out) == len(lines):
-                return out
-            log.debug("TranslateGemma returned %d lines instead of %d – translating one by one", len(out), len(lines))
-        return [clean_line(self.chat([{"role": "user", "content": self._tg_prompt(l, src, tgt_code, tgt_name)}],
-                                     max_tokens=200)) for l in lines]
+            if len(out) == len(texts):
+                return out[len(ctx):]
+            if ctx:  # line count changed – try again without the context window
+                return self._translate_tg(lines, src, tgt_code, tgt_name, [], gender, profanity)
+            log.debug("TranslateGemma returned %d lines instead of %d – translating one by one", len(out), len(texts))
+        return [clean_line(self.chat([{"role": "user", "content": self._tg_prompt(
+                    " ".join(l.text.split()), src, tgt_code, tgt_name,
+                    self._tg_hints(l.gender if gender else None, profanity))}], max_tokens=200)) for l in lines]
 
     # --- generic chat model (Gemma, Qwen, Bielik, Llama…) ---
-    def _translate_chat(self, lines: List[str], src: str, tgt_name: str, context) -> List[str]:
+    def _translate_chat(self, lines: List[TLine], src: str, tgt_name: str, before: List[TLine],
+                        after: List[TLine], names: List[str], gender: bool, profanity: bool) -> List[str]:
         n = len(lines)
         sn = lang_name(src)
-        system = (f"You are a professional subtitle translator. You translate film and TV subtitles from {sn} into {tgt_name}.\n"
+
+        def lab(l: TLine) -> str:
+            if gender and l.gender == "f":
+                return "[woman] "
+            if gender and l.gender == "m":
+                return "[man] "
+            return ""
+
+        def one(l: TLine) -> str:
+            return " ".join(l.text.split())
+
+        system = (f"You are a professional subtitle translator. You translate film and TV dialogue from {sn} into {tgt_name}.\n"
                   "Rules:\n"
                   "- Translate every numbered line separately and keep its number, formatted as: <number>. <translation>\n"
-                  f"- Output exactly {n} numbered line(s) and nothing else: no notes, no quotes, no original text.\n"
-                  "- Keep it short and natural, like professional subtitles. Keep names unchanged.\n"
+                  f"- Output exactly {n} numbered line(s) and nothing else: no notes, no labels, no quotes, no original text.\n"
+                  "- Keep it short and natural, like good subtitles. Do not translate names (inflect them "
+                  "if the target language requires it).\n"
                   "- Lines may be fragments of one sentence: translate them so they read naturally in sequence.")
+        if gender:
+            system += ("\n- A [woman] or [man] label in front of a line says who is speaking (guessed from the voice, "
+                       "it can be wrong). Use it for grammatical forms that depend on the speaker's gender (verb endings, "
+                       "adjectives); in a dialogue the person addressed is usually the previous speaker. "
+                       "Never output these labels.")
+        if profanity:
+            system += ("\n- Translate swearing, insults and slang faithfully, with the same strength as the original. "
+                       "Do not censor, soften or leave them out.")
         if self.no_think:
             system += "\n/no_think"
-        parts = []
-        if context:
-            parts.append("Previous subtitles, for context only (do NOT translate or repeat them):")
-            for s, t in context:
-                parts.append(f"- {s}" + (f"  =>  {t}" if t else ""))
+        parts: List[str] = []
+        if names:
+            parts += [f"Recurring names in this video (spell them consistently): {', '.join(names)}.", ""]
+        if before:
+            parts.append("Earlier lines, for context only (do NOT translate or repeat them):")
+            parts += [f"- {lab(l)}{one(l)}" + (f"  =>  {l.tr}" if l.tr else "") for l in before]
             parts.append("")
         parts.append(f"Translate into {tgt_name}:")
-        parts += [f"{i}. {' '.join(l.split())}" for i, l in enumerate(lines, 1)]
+        parts += [f"{i}. {lab(l)}{one(l)}" for i, l in enumerate(lines, 1)]
+        if after:
+            parts += ["", "Next lines, for context only (do NOT translate them):"]
+            parts += [f"- {lab(l)}{one(l)}" for l in after]
         res = self.chat([{"role": "system", "content": system}, {"role": "user", "content": "\n".join(parts)}],
                         max_tokens=90 * n + 60)
         got: Dict[int, str] = {}
@@ -1006,18 +1210,25 @@ class Translator:
         for i, l in enumerate(lines, 1):
             if got.get(i):
                 out.append(got[i])
-            else:  # the model skipped a line – translate it on its own
-                sys1 = f"Translate the user's text from {sn} into {tgt_name}. Output only the translation."
-                if self.no_think:
-                    sys1 += " /no_think"
-                out.append(clean_line(self.chat([{"role": "system", "content": sys1},
-                                                 {"role": "user", "content": l}], max_tokens=200)))
+                continue
+            # the model skipped a line – translate it on its own
+            sys1 = f"Translate the user's text from {sn} into {tgt_name}. Output only the translation."
+            if gender and l.gender:
+                sys1 += " The speaker is a " + ("woman." if l.gender == "f" else "man.")
+            if profanity:
+                sys1 += " Keep any swearing as strong as in the original."
+            if self.no_think:
+                sys1 += " /no_think"
+            out.append(clean_line(self.chat([{"role": "system", "content": sys1},
+                                             {"role": "user", "content": one(l)}], max_tokens=200)))
         return out
 
-    def translate(self, lines: List[str], src: str, tgt_code: str, tgt_name: str, context=None) -> List[str]:
+    def translate(self, lines: List[TLine], src: str, tgt_code: str, tgt_name: str,
+                  before: Optional[List[TLine]] = None, after: Optional[List[TLine]] = None,
+                  names: Optional[List[str]] = None, gender: bool = False, profanity: bool = False) -> List[str]:
         if self.style == "translategemma":
-            return self._translate_tg(lines, src or "en", tgt_code, tgt_name)
-        return self._translate_chat(lines, src, tgt_name, context or [])
+            return self._translate_tg(lines, src or "en", tgt_code, tgt_name, before or [], gender, profanity)
+        return self._translate_chat(lines, src, tgt_name, before or [], after or [], names or [], gender, profanity)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1034,6 +1245,8 @@ class Cue:
     created: float = field(default_factory=time.monotonic)
     slot: Optional[Tuple[float, float]] = None          # live mode: when to display (monotonic time)
     skipped: bool = False
+    gender: Optional[str] = None                        # speaker gender guessed from the voice: 'm' / 'f' / None
+    f0: float = 0.0                                     # median voice pitch [Hz]
 
 
 class Coverage:
@@ -1096,6 +1309,8 @@ class Session:
         self.closed = False
         self.reader: Optional[FileAudioReader] = None   # used only by the ASR thread
         self.live_commit = time.monotonic()
+        self.name_all: collections.Counter = collections.Counter()   # capitalised occurrences
+        self.name_mid: collections.Counter = collections.Counter()   # … of which in mid-sentence
         self.exported = False
         self.done_logged = False
         path = uri_to_path(uri)
@@ -1105,6 +1320,16 @@ class Session:
         i = bisect.bisect_right(self.starts, cue.start)
         self.starts.insert(i, cue.start)
         self.cues.insert(i, cue)
+        if cue.lang != "de":  # German capitalises every noun – no name list there
+            for word, mid in extract_names(cue.src):
+                self.name_all[word] += 1
+                if mid:
+                    self.name_mid[word] += 1
+
+    def top_names(self, n: int = 12) -> List[str]:
+        """Recurring names: capitalised at least once in mid-sentence (so not just a sentence start)
+        and mentioned at least twice."""
+        return [w for w, k in self.name_all.most_common() if k >= 2 and self.name_mid[w]][:n]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1126,6 +1351,8 @@ class Engine:
             "pos": cfg.s("subtitles", "position") or "bottom",
             "orig": cfg.b("subtitles", "show_original"),
             "full": False,
+            "gender": cfg.b("context", "speaker_gender"),
+            "profanity": cfg.b("llm", "keep_profanity"),
         }
         self.session: Optional[Session] = None
         self.playhead = 0.0
@@ -1155,6 +1382,11 @@ class Engine:
         self.commit_delay = max(0.5, cfg.f("loopback", "commit_delay"))
         self.max_lag = max(4.0, cfg.f("loopback", "max_lag"))
         self.context_prompt = cfg.b("asr", "context_prompt")
+        self.prev_lines = max(0, cfg.i("context", "previous_lines"))
+        self.next_lines = max(0, cfg.i("context", "next_lines"))
+        self.names_on = cfg.b("context", "names")
+        self.male_below = cfg.f("context", "male_below_hz") or 155.0
+        self.female_above = cfg.f("context", "female_above_hz") or 170.0
 
     # ---------- start / stop ----------
     def start(self) -> None:
@@ -1182,7 +1414,7 @@ class Engine:
             src, sample = ("de", "Hallo, wie geht es dir?") if code == "en" else ("en", "Hello, how are you?")
             try:
                 t0 = time.monotonic()
-                r = self.translator.translate([sample], src, code, name)
+                r = self.translator.translate([TLine(sample)], src, code, name)
                 log.info(tr("llm_ready", sec=time.monotonic() - t0, src=sample, out=r[0] if r else ""))
             except Exception as e:
                 self.llm_ok, self.llm_msg = False, str(e)
@@ -1192,14 +1424,19 @@ class Engine:
 
     # ---------- helpers ----------
     def target(self) -> Tuple[str, str, str]:
-        """(key, code, English name) of the target language."""
+        """(cache key, code, English name) of the target language. The key also encodes the options that
+        change a translation (gender hints, profanity), so toggling them re-translates lines lazily."""
         code = self.settings["lang"]
         name = self.settings["lang_name"].strip()
+        flags = ("|g" if self.settings["gender"] else "") + ("|p" if self.settings["profanity"] else "")
         if code in LANGS and not name:
-            return code, code, LANGS[code]
+            return code + flags, code, LANGS[code]
         nm = name or code
         c2 = NAME_TO_CODE.get(nm.lower()) or (re.sub(r"[^a-z]", "", nm.lower())[:3] or "xx")
-        return "custom:" + nm.lower(), c2, nm
+        return "custom:" + nm.lower() + flags, c2, nm
+
+    def _gmark(self, c: Cue) -> str:
+        return {"f": "[" + tr("g_f") + "] ", "m": "[" + tr("g_m") + "] "}.get(c.gender or "", "")
 
     def _est_playhead(self, now: Optional[float] = None) -> float:
         now = now or time.monotonic()
@@ -1362,11 +1599,16 @@ class Engine:
                 s["orig"] = q["orig"].lower() in truthy
             if "full" in q:
                 s["full"] = q["full"].lower() in truthy
+            if "gender" in q:
+                s["gender"] = q["gender"].lower() in truthy
+            if "profanity" in q:
+                s["profanity"] = q["profanity"].lower() in truthy
             if reset:
                 self._drop_session()
             self.cond.notify_all()
             key, code, name = self.target()
-            extra = (tr("with_original") if s["orig"] else "") + (tr("whole_file") if s["full"] else "")
+            extra = ((tr("with_original") if s["orig"] else "") + (tr("whole_file") if s["full"] else "")
+                     + (tr("with_gender") if s["gender"] else "") + (tr("with_profanity") if s["profanity"] else ""))
             log.info(tr("settings_log", state=tr("state_on" if s["on"] else "state_off"), target=name,
                         src=s["src"], mode=s["mode"], pos=s["pos"], extra=extra))
         return self.status_text()
@@ -1400,6 +1642,10 @@ class Engine:
             if sess:
                 done = sum(1 for c in sess.cues if key in c.tr)
                 lines["cues"] = f"{done}/{len(sess.cues)}"
+                lines["gender_on"] = "1" if self.settings["gender"] else "0"
+                for g in ("f", "m"):
+                    lines["gender_" + g] = str(sum(1 for c in sess.cues if c.gender == g))
+                lines["gender_u"] = str(sum(1 for c in sess.cues if c.gender is None))
                 if sess.mode == "file":
                     ph = self._est_playhead()
                     lines["ahead"] = f"{max(0.0, sess.coverage.first_gap(ph) - ph):.0f}"
@@ -1531,7 +1777,8 @@ class Engine:
             try:
                 src = uri_to_path(sess.uri) or sess.uri
                 reader = FileAudioReader(src, self.cfg.s("file", "audio_stream") or "auto",
-                                         self.cfg.s("file", "audio_language"))
+                                         self.cfg.s("file", "audio_language"),
+                                         self.cfg.s("file", "center_channel") or "auto")
             except Exception as e:
                 with self.lock:
                     sess.error = tr("err_open_audio", e=e)
@@ -1584,6 +1831,8 @@ class Engine:
             if kept is None:
                 commit_to, kept = got, segs
             break
+        voices = [classify_gender(audio[int(max(0.0, s.start) * SR): int(min(got, s.end) * SR)],
+                                  self.male_below, self.female_above) for s in kept]
         with self.cond:
             if self.session is not sess:
                 return
@@ -1595,7 +1844,7 @@ class Engine:
                     log.info(tr("lang_detected", lang=lang_name(best)))
             recent = [norm_text(c.src) for c in sess.cues[-3:]]
             added = 0
-            for s in kept:
+            for s, (g, f0) in zip(kept, voices):
                 for a, b, txt in split_long(s, self.line_chars * 2):
                     A, B = start + a, start + max(b, a + 0.3)
                     if nxt is not None and A >= nxt - 0.2:
@@ -1603,7 +1852,7 @@ class Engine:
                     nt = norm_text(txt)
                     if len(nt) >= 12 and nt in recent:  # Whisper looping on itself
                         continue
-                    sess.add_cue(Cue(next(self.cue_ids), A, B, txt, lang or sess.src_lang or "en"))
+                    sess.add_cue(Cue(next(self.cue_ids), A, B, txt, lang or sess.src_lang or "en", gender=g, f0=f0))
                     recent.append(nt)
                     added += 1
             sess.coverage.add(start, start + commit_to)
@@ -1646,6 +1895,8 @@ class Engine:
         final = [s for s in segs if s.end <= dur - self.commit_delay]
         if not final and segs and dur >= 15:
             final = segs[:-1] or (segs if dur >= 24 else [])
+        voices = [classify_gender(audio[int(max(0.0, s.start) * SR): int(min(dur, s.end) * SR)],
+                                  self.male_below, self.female_above) for s in final]
         if not segs:
             new_commit = a0 + max(0.0, dur - 1.0)
         elif final:
@@ -1656,13 +1907,14 @@ class Engine:
             if self.session is not sess:
                 return
             recent = [norm_text(c.src) for c in sess.cues[-3:]]
-            for s in final:
+            for s, (g, f0) in zip(final, voices):
                 for a, b, txt in split_long(s, self.line_chars * 2):
                     nt = norm_text(txt)
                     if len(nt) >= 12 and nt in recent:
                         continue
                     m = self._media_at(a0 + a)
-                    sess.add_cue(Cue(next(self.cue_ids), m, m + (b - a), txt, lang or sess.src_lang or "en"))
+                    sess.add_cue(Cue(next(self.cue_ids), m, m + (b - a), txt, lang or sess.src_lang or "en",
+                                     gender=g, f0=f0))
                     recent.append(nt)
             sess.live_commit = max(sess.live_commit, new_commit)
             self.cond.notify_all()
@@ -1676,12 +1928,14 @@ class Engine:
                     self._maybe_autoexport()
                     self.cond.wait(0.5)
                     continue
-                sess, cues, ctx, src, key, code, name = job
+                sess, cues, before, after, names, src, key, code, name = job
+                gender, profanity = self.settings["gender"], self.settings["profanity"]
                 for c in cues:
                     self.inflight.add(c.id)
             t0 = time.monotonic()
             try:
-                res = self.translator.translate([c.src for c in cues], src, code, name, ctx)
+                res = self.translator.translate([TLine(c.src, c.gender) for c in cues], src, code, name,
+                                                before, after, names, gender, profanity)
                 if len(res) != len(cues):
                     raise RuntimeError(tr("err_count_mismatch"))
                 self.llm_ok, self.llm_msg = True, "OK"
@@ -1698,7 +1952,7 @@ class Engine:
                         c.tr[key] = r or c.src
                         if sess.mode == "loopback":
                             self._schedule_live(c, c.tr[key])
-                        log.info("💬 %s  %s\n          → %s", fmt_ts(c.start), c.src, c.tr[key])
+                        log.info("💬 %s  %s%s\n          → %s", fmt_ts(c.start), self._gmark(c), c.src, c.tr[key])
                     log.debug("LLM: %d lines in %.1f s", len(cues), dt)
                 self.cond.notify_all()
             if res is None:
@@ -1735,10 +1989,19 @@ class Engine:
             ph = self._est_playhead(now)
             i0 = max(0, bisect.bisect_left(sess.starts, ph - 8.0) - 1)
             order = list(range(i0, len(sess.cues))) + list(range(0, i0))
+
+        def ready(c: Cue) -> bool:
+            """File mode waits until ~6 s after a line have been analysed, so the next lines can be given
+            as context – unless the line is coming up soon or the analysis has reached the end."""
+            if live or self.next_lines == 0 or c.start - ph < 15.0:
+                return True
+            end = sess.coverage.first_gap(c.end)
+            return end >= c.end + 6.0 or (sess.duration is not None and end >= sess.duration - 0.1)
+
         first = None
         for j in order:
             c = sess.cues[j]
-            if not needs(c):
+            if not needs(c) or not ready(c):
                 continue
             if c.lang == code:  # same language – nothing to translate
                 c.tr[key] = c.src
@@ -1751,27 +2014,43 @@ class Engine:
             return None
         head = sess.cues[first]
         if live:
-            limit = 3
+            urgent, limit = True, 3
         else:
             urgent = head.start - self._est_playhead(now) < 4.0
             limit = 2 if urgent else self.translator.batch_size
+        # TranslateGemma gets one gender hint per request, so its batches keep one speaker gender
+        tg_gender = self.translator.style == "translategemma" and self.settings["gender"]
         batch, j = [head], first + 1
         while len(batch) < limit and j < len(sess.cues):
             c = sess.cues[j]
-            if not needs(c) or c.lang != head.lang:
+            if not needs(c) or not ready(c) or c.lang != head.lang or (tg_gender and c.gender != head.gender):
                 break
             batch.append(c)
             j += 1
-        ctx, k = [], first - 1
-        while k >= 0 and len(ctx) < self.translator.context_lines:
+        before: List[TLine] = []
+        k = first - 1
+        while k >= 0 and len(before) < self.prev_lines:
             c = sess.cues[k]
             if c.start < head.start - 30:
                 break
             if not c.skipped:
-                ctx.append((c.src, c.tr.get(key, "")))
+                before.append(TLine(c.src, c.gender, c.tr.get(key, "")))
             k -= 1
-        ctx.reverse()
-        return sess, batch, ctx, head.lang, key, code, name
+        before.reverse()
+        if urgent and self.translator.style == "translategemma":
+            before = before[-1:]  # TranslateGemma re-translates its context lines – keep the delay low
+        after: List[TLine] = []
+        if not live:  # file mode knows what comes next thanks to the look-ahead
+            last = batch[-1]
+            while j < len(sess.cues) and len(after) < self.next_lines:
+                c = sess.cues[j]
+                if c.start > last.end + 20:
+                    break
+                if not c.skipped:
+                    after.append(TLine(c.src, c.gender))
+                j += 1
+        names = sess.top_names() if self.names_on else []
+        return sess, batch, before, after, names, head.lang, key, code, name
 
     def _maybe_autoexport(self) -> None:
         sess = self.session

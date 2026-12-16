@@ -35,6 +35,8 @@ local TEXT = {
     ui_auto = "Automatic (same as VLC)",
     show_orig = "Also show the original",
     full = "Analyze the whole file (full .srt export)",
+    gender = "Detect speaker gender",
+    profanity = "Keep swearing (no censoring)",
     btn_start = "▶  Start",
     btn_stop = "■  Stop",
     btn_apply = "Apply changes",
@@ -51,6 +53,7 @@ local TEXT = {
     st_video = "<b>Video:</b> {v}",
     st_cues = " - translated lines: {v}",
     st_ahead = ", look-ahead: {v} s",
+    st_gender = "<b>Speaker gender:</b> women {f}, men {m}, unknown {u}",
     st_error = "<font color='#c0392b'><b>Error:</b> {v}</font>",
     st_module_ok = "<b>Subtitle module:</b> running",
     st_module_down = "<font color='#c0392b'><b>Subtitle module:</b> not running</font> - click "
@@ -87,6 +90,8 @@ local TEXT = {
     ui_auto = "Automatycznie (jak VLC)",
     show_orig = "Pokaż też oryginał",
     full = "Analizuj cały plik (pełny eksport .srt)",
+    gender = "Rozpoznawaj płeć mówiącego",
+    profanity = "Nie łagodź wulgaryzmów",
     btn_start = "▶  Start",
     btn_stop = "■  Stop",
     btn_apply = "Zastosuj zmiany",
@@ -103,6 +108,7 @@ local TEXT = {
     st_video = "<b>Film:</b> {v}",
     st_cues = " - przetłumaczone kwestie: {v}",
     st_ahead = ", wyprzedzenie: {v} s",
+    st_gender = "<b>Płeć mówiących:</b> kobiety {f}, mężczyźni {m}, nieznana {u}",
     st_error = "<font color='#c0392b'><b>Błąd:</b> {v}</font>",
     st_module_ok = "<b>Moduł napisów:</b> działa",
     st_module_down = "<font color='#c0392b'><b>Moduł napisów:</b> nie działa</font> - kliknij "
@@ -160,7 +166,7 @@ local MODES = { "auto", "file", "loopback" }
 local POSITIONS = { "bottom", "top" }
 
 local settings = { lang = "", lang_name = "", src = "auto", mode = "auto", pos = "bottom",
-                   orig = "0", full = "0", engine = "", ui = "auto" }
+                   orig = "0", full = "0", gender = "1", profanity = "1", engine = "", ui = "auto" }
 local dlg = nil
 local w = {}
 local src_ids = {}   -- id in the "spoken language" dropdown -> code
@@ -169,7 +175,7 @@ local ui = "en"      -- resolved interface language
 function descriptor()
   return {
     title = "Live Translate",
-    version = "1.1.0",
+    version = "1.2.0",
     author = "Wojtek",
     shortdesc = "Live Translate",
     description = "Real-time translated subtitles: speech recognition (Whisper) + a local LLM "
@@ -267,7 +273,8 @@ end
 local function save_settings()
   local f = fopen(settings_path(), "wb")
   if not f then return end
-  for _, k in ipairs({ "lang", "lang_name", "src", "mode", "pos", "orig", "full", "engine", "ui" }) do
+  for _, k in ipairs({ "lang", "lang_name", "src", "mode", "pos", "orig", "full", "gender", "profanity",
+                       "engine", "ui" }) do
     f:write(k .. "=" .. tostring(settings[k] or "") .. "\n")
   end
   f:close()
@@ -364,6 +371,9 @@ local function status_html(msg, skip_intf)
       if kv.cues then s = s .. T("st_cues", { v = esc(kv.cues) }) end
       if kv.ahead then s = s .. T("st_ahead", { v = esc(kv.ahead) }) end
       parts[#parts + 1] = s
+      if kv.gender_on == "1" and kv.gender_f then
+        parts[#parts + 1] = T("st_gender", { f = esc(kv.gender_f), m = esc(kv.gender_m), u = esc(kv.gender_u) })
+      end
     end
     if kv.error and kv.error ~= "" then
       parts[#parts + 1] = T("st_error", { v = esc(kv.error) })
@@ -398,15 +408,18 @@ local function read_widgets()
   settings.ui = (uid == 0) and "auto" or (UI_LANGS[uid] and UI_LANGS[uid][1]) or settings.ui
   settings.orig = w.orig:get_checked() and "1" or "0"
   settings.full = w.full:get_checked() and "1" or "0"
+  settings.gender = w.gender:get_checked() and "1" or "0"
+  settings.profanity = w.profanity:get_checked() and "1" or "0"
   settings.engine = trim(w.engine:get_text())
 end
 
 local function config_query(on)
   local lang, name = settings.lang, ""
   if settings.lang_name ~= "" then lang, name = "custom", settings.lang_name end
-  local q = string.format("on=%d&lang=%s&lang_name=%s&src=%s&mode=%s&pos=%s&orig=%s&full=%s&ui=%s",
+  local q = string.format(
+    "on=%d&lang=%s&lang_name=%s&src=%s&mode=%s&pos=%s&orig=%s&full=%s&gender=%s&profanity=%s&ui=%s",
     on and 1 or 0, urlenc(lang), urlenc(name), urlenc(settings.src), urlenc(settings.mode),
-    urlenc(settings.pos), settings.orig, settings.full, ui)
+    urlenc(settings.pos), settings.orig, settings.full, settings.gender, settings.profanity, ui)
   if on then var_put(VAR_CFG, q) end  -- the subtitle module restores these after an engine restart
   return "/config?" .. q
 end
@@ -486,6 +499,10 @@ local function build_dialog()
 
   w.orig = dlg:add_check_box(T("show_orig"), settings.orig == "1", 1, r, 1, 1)
   w.full = dlg:add_check_box(T("full"), settings.full == "1", 2, r, 2, 1)
+  r = r + 1
+
+  w.gender = dlg:add_check_box(T("gender"), settings.gender == "1", 1, r, 1, 1)
+  w.profanity = dlg:add_check_box(T("profanity"), settings.profanity == "1", 2, r, 2, 1)
   r = r + 1
 
   dlg:add_button(T("btn_start"), on_start, 1, r, 1, 1)
